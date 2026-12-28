@@ -109,7 +109,7 @@ class OpenAICompatibleLLMClient:
 
         retrying = Retrying(
             stop=stop_after_attempt(self.max_attempts),
-            wait=wait_exponential_jitter(initial=self.retry_wait_initial, max=8.0),
+            wait=wait_exponential_jitter(multiplier=self.retry_wait_initial, max=8.0),
             retry=retry_if_exception_type(LLMTransientError),
             reraise=True,
         )

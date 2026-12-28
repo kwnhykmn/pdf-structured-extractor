@@ -4,6 +4,7 @@ from pathlib import Path
 import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 from pdfminer.pdfparser import PDFSyntaxError
+from pdfplumber.utils.exceptions import PdfminerException
 
 from src.schemas import ExtractedTable, ParsedDocument
 
@@ -80,6 +81,13 @@ def extract_pdf(file_path: str | Path, max_pages: int = 20) -> ParsedDocument:
     except PDFPasswordIncorrect as exc:
         logger.error("Password-protected PDF rejected: %s", path.name)
         raise PDFParseError(f"암호로 잠긴 PDF는 처리할 수 없습니다: {path.name}") from exc
+    except PdfminerException as exc:
+        cause = exc.args[0] if exc.args else None
+        if isinstance(cause, PDFPasswordIncorrect) or isinstance(exc.__context__, PDFPasswordIncorrect):
+            logger.error("Password-protected PDF rejected: %s", path.name)
+            raise PDFParseError(f"암호로 잠긴 PDF는 처리할 수 없습니다: {path.name}") from exc
+        logger.exception("Corrupted or unreadable PDF: %s", path.name)
+        raise PDFParseError(f"손상되었거나 읽을 수 없는 PDF입니다: {path.name}") from exc
     except (PDFSyntaxError, OSError, ValueError) as exc:
         logger.exception("Corrupted or unreadable PDF: %s", path.name)
         raise PDFParseError(f"손상되었거나 읽을 수 없는 PDF입니다: {path.name}") from exc
