@@ -6,6 +6,7 @@ import httpx
 from pydantic import ValidationError
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
+from src.context_optimizer import PreparedContext, optimize_context
 from src.schemas import DocumentSummary, ParsedDocument
 
 logger = logging.getLogger(__name__)
@@ -25,22 +26,35 @@ class LLMResponseFormatError(LLMClientError):
     """LLM 응답이 JSON이 아니거나 Pydantic 스키마를 위반했을 때"""
 
 
-def build_prompt(doc: ParsedDocument, max_chars: int = 8000) -> str:
-    table_lines: list[str] = []
-    for idx, table in enumerate(doc.tables[:5], start=1):
-        header_str = " | ".join(table.headers)
-        preview_rows = [" | ".join(row) for row in table.rows[:5]]
-        table_lines.append(f"[표 {idx} - Page {table.page}]\n헤더: {header_str}\n" + "\n".join(preview_rows))
+def build_prompt(
+    doc: ParsedDocument,
+    ctx: PreparedContext | None = None,
+    max_chars: int = 16000,
+    max_tables: int = 5,
+) -> str:
+    prepared = ctx if ctx is not None else optimize_context(doc, max_chars=max_chars, max_tables=max_tables)
 
-    trimmed_text = doc.raw_text[:max_chars]
+    table_lines: list[str] = []
+    for idx, table in enumerate(prepared.tables, start=1):
+        header_str = " | ".join(table.headers)
+        preview_rows = [" | ".join(row) for row in table.rows[:8]]
+        table_lines.append(
+            f"[표 {idx} - Page {table.page}]\n헤더: {header_str}\n" + "\n".join(preview_rows)
+        )
+
     schema_hint = json.dumps(DocumentSummary.model_json_schema(), ensure_ascii=False)
+    notice_block = (
+        f"\n[입력 제약 안내]\n{prepared.truncation_notice}\n"
+        if prepared.truncation_notice
+        else ""
+    )
 
     return (
         "아래 PDF 문서 내용을 분석해 반드시 지정된 JSON 스키마에 맞는 단일 JSON 객체만 출력하세요.\n"
         f"JSON 스키마:\n{schema_hint}\n\n"
-        f"파일명: {doc.source_file} (총 {doc.page_count}쪽)\n\n"
-        f"[본문 텍스트]\n{trimmed_text}\n\n"
-        f"[추출된 표 요약]\n{chr(10).join(table_lines) if table_lines else '없음'}"
+        f"파일명: {doc.source_file} (총 {doc.page_count}쪽){notice_block}\n"
+        f"[본문 텍스트]\n{prepared.text}\n\n"
+        f"[우선순위 선별 표]\n{chr(10).join(table_lines) if table_lines else '없음'}"
     )
 
 
@@ -54,6 +68,8 @@ class OpenAICompatibleLLMClient:
         read_timeout: float = 30.0,
         max_attempts: int = 3,
         retry_wait_initial: float = 1.0,
+        max_chars: int = 16000,
+        max_tables: int = 5,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
@@ -61,6 +77,8 @@ class OpenAICompatibleLLMClient:
         self.model = model or os.getenv("LLM_MODEL", "gpt-4o-mini")
         self.max_attempts = max_attempts
         self.retry_wait_initial = retry_wait_initial
+        self.max_chars = max_chars
+        self.max_tables = max_tables
         self._timeout = httpx.Timeout(connect=connect_timeout, read=read_timeout, write=10.0, pool=5.0)
         self._http_client = http_client
 
@@ -97,13 +115,17 @@ class OpenAICompatibleLLMClient:
             raise LLMResponseFormatError("LLM API 응답 본문이 유효한 JSON이 아닙니다.") from exc
 
     def summarize(self, doc: ParsedDocument) -> DocumentSummary:
+        ctx = optimize_context(doc, max_chars=self.max_chars, max_tables=self.max_tables)
+        if ctx.truncation_notice:
+            logger.warning("Context optimized with truncation: %s", ctx.truncation_notice)
+
         payload = {
             "model": self.model,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": "당신은 문서를 정확히 구조화하는 어시스턴트입니다. 반드시 JSON으로만 답하세요."},
-                {"role": "user", "content": build_prompt(doc)},
+                {"role": "user", "content": build_prompt(doc, ctx=ctx)},
             ],
         }
 
@@ -114,7 +136,15 @@ class OpenAICompatibleLLMClient:
             reraise=True,
         )
 
-        logger.info("Calling LLM API: model=%s, file=%s", self.model, doc.source_file)
+        logger.info(
+            "Calling LLM API: model=%s, file=%s, chars=%d/%d, tables=%d/%d",
+            self.model,
+            doc.source_file,
+            ctx.included_chars,
+            ctx.original_chars,
+            len(ctx.tables),
+            ctx.total_tables,
+        )
         data = retrying(self._post_chat_completion, payload)
 
         try:
@@ -127,6 +157,18 @@ class OpenAICompatibleLLMClient:
         except ValidationError as exc:
             logger.error("LLM JSON failed schema validation: %s", exc)
             raise LLMResponseFormatError(f"LLM 출력이 DocumentSummary 스키마와 맞지 않습니다: {exc}") from exc
+
+        # LLM이 confidence_note를 null로 내려줘도, 실제 생략이 발생했다면 시스템 경고를 강제 주입
+        if ctx.truncation_notice:
+            system_note = f"[시스템 안내] {ctx.truncation_notice}"
+            if summary.confidence_note:
+                if ctx.truncation_notice not in summary.confidence_note:
+                    merged_note = f"{summary.confidence_note} | {system_note}"
+                else:
+                    merged_note = summary.confidence_note
+            else:
+                merged_note = system_note
+            summary = summary.model_copy(update={"confidence_note": merged_note})
 
         logger.info("LLM summarization succeeded: title=%s, points=%d", summary.title, len(summary.key_points))
         return summary

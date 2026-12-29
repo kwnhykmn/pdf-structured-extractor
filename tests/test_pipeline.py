@@ -3,6 +3,7 @@ import json
 import httpx
 import pytest
 
+from src.context_optimizer import optimize_context
 from src.llm_client import (
     LLMClientError,
     LLMResponseFormatError,
@@ -10,7 +11,7 @@ from src.llm_client import (
 )
 from src.pdf_parser import EmptyPDFError, PDFParseError, extract_pdf
 from src.pipeline import run_pipeline
-from src.schemas import DocumentSummary, ParsedDocument
+from src.schemas import DocumentSummary, ExtractedTable, ParsedDocument
 
 
 class _FakePage:
@@ -150,7 +151,7 @@ def test_llm_client_does_not_retry_on_401_and_rejects_broken_json():
     )
     with pytest.raises(LLMClientError):
         client_401.summarize(doc)
-    assert call_count["n"] == 1  # 401은 재시도하면 안 됨
+    assert call_count["n"] == 1
 
     def broken_json_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -166,3 +167,67 @@ def test_llm_client_does_not_retry_on_401_and_rejects_broken_json():
     )
     with pytest.raises(LLMResponseFormatError):
         client_bad_json.summarize(doc)
+
+
+def test_context_optimizer_filters_noise_tables_and_preserves_head_tail():
+    """7. 노이즈 표 제거 + 정보 밀도순 표 우선순위 정렬 + Head/Tail 본문 보존"""
+    long_text = "HEAD_START " + ("본문내용 " * 120) + " TAIL_END"
+    noise_table = ExtractedTable(page=1, headers=["\ueddb"], rows=[["\ueddc"]])
+    sparse_table = ExtractedTable(page=2, headers=["비고", "메모"], rows=[["참고사항", ""]])
+    dense_table = ExtractedTable(
+        page=8,
+        headers=["Model", "EN-DE BLEU", "EN-FR BLEU"],
+        rows=[
+            ["Transformer (base)", "27.3", "38.1"],
+            ["Transformer (big)", "28.4", "41.8"],
+        ],
+    )
+    doc = ParsedDocument(
+        source_file="paper.pdf",
+        page_count=15,
+        raw_text=long_text,
+        tables=[noise_table, sparse_table, dense_table],
+    )
+
+    ctx = optimize_context(doc, max_chars=200, max_tables=1)
+
+    assert ctx.text_truncated is True
+    assert "HEAD_START" in ctx.text
+    assert "TAIL_END" in ctx.text
+    assert ctx.useful_tables == 2          # 특수 아이콘 노이즈 표 1개 제외됨
+    assert len(ctx.tables) == 1
+    assert ctx.tables[0].page == 8         # 숫자·다열 밀도가 높은 8쪽 표가 1순위로 선별됨
+    assert ctx.omitted_tables == 1
+    assert ctx.truncation_notice is not None
+
+
+def test_llm_client_injects_truncation_notice_into_confidence_note():
+    """8. 본문 생략 발생 시 LLM이 confidence_note를 null로 줘도 시스템 경고 자동 주입"""
+    valid_summary = {
+        "title": "긴 보고서",
+        "document_type": "보고서",
+        "key_points": ["핵심 요약"],
+        "action_items": [],
+        "confidence_note": None,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(valid_summary, ensure_ascii=False)}}]},
+        )
+
+    llm = OpenAICompatibleLLMClient(
+        api_key="test-key",
+        max_attempts=1,
+        retry_wait_initial=0.0,
+        max_chars=100,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    doc = ParsedDocument(source_file="long.pdf", page_count=10, raw_text="가" * 500)
+
+    summary = llm.summarize(doc)
+
+    assert summary.confidence_note is not None
+    assert "[시스템 안내]" in summary.confidence_note
+    assert "생략됨" in summary.confidence_note
