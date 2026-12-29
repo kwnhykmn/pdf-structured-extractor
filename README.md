@@ -3,14 +3,14 @@
 PDF 파일에서 텍스트와 표를 추출한 뒤, LLM API로 정해진 JSON 형식에 맞춰 요약 결과를 뽑아주는 Python CLI 도구입니다.
 
 ## 만든 이유
-PDF 문서를 LLM에 그대로 넘기면 깨진 파일이나 스캔 이미지 PDF에서 에러가 나거나, 응답 형식이 매번 달라져 후처리가 번거로운 문제가 있습니다. 추출 → 입력 정리 → LLM 호출 → 결과 검증 과정을 파이프라인으로 묶고, 예외 상황과 테스트 코드까지 포함해 정리해 본 프로젝트입니다.
+관심 있는 직무 채용 공고에서 자주 보이는 기술들(PDF 텍스트·표 추출, LLM API 연동, 예외 처리, 테스트 코드)을 직접 써보고 익히기 위해 만든 프로젝트입니다.
 
 ## 구조 및 기능
-- `src/pdf_parser.py`: `pdfplumber`로 텍스트와 표를 추출합니다. 없는 파일, PDF가 아닌 파일, 손상·암호화된 파일(`PdfminerException` 등), 텍스트가 없는 스캔/이미지 PDF를 사전에 걸러냅니다.
-- `src/context_optimizer.py`: 빈 칸이나 특수문자만 들어 있는 가짜 표를 제외하고, 내용이 많은 표 위주로 우선순위를 매깁니다. 긴 문서는 앞부분(60%)과 뒷부분(40%)을 함께 넣어 뒷내용이 통째로 잘리지 않게 하고, 생략이 발생하면 결과의 `confidence_note`에 표시합니다.
+- `src/pdf_parser.py`: `pdfplumber`로 텍스트와 표를 추출합니다. 없는 파일, PDF가 아닌 파일, 열리지 않거나 손상된 파일(`PdfminerException` 등), 텍스트가 없는 이미지 PDF를 API 호출 전에 걸러냅니다.
+- `src/context_optimizer.py`: 빈 칸이나 특수문자만 들어 있는 표를 제외하고, 내용과 숫자가 많은 표 위주로 우선순위를 매깁니다. 긴 문서는 앞부분(60%)과 뒷부분(40%)을 함께 넣어 뒷내용이 통째로 잘리지 않게 하고, 생략이 발생하면 결과의 `confidence_note`에 표시합니다.
 - `src/llm_client.py`: `httpx`로 connect/read 타임아웃을 나눠 설정하고, `tenacity`로 429·5xx·네트워크 오류만 재시도합니다. 401 같은 인증 오류는 바로 실패 처리합니다.
 - `src/schemas.py`: `Pydantic`으로 LLM 출력 JSON이 필수 필드와 타입을 지키는지 검증합니다.
-- `src/pipeline.py` / `tests/test_pipeline.py`: CLI 실행 진입점(`--dry-run`, `--output` 지원)과 외부 API 키 없이 돌아가는 `pytest` 테스트 8개를 작성했습니다.
+- `src/pipeline.py` / `tests/test_pipeline.py`: CLI 실행 진입점(`--dry-run`, `--output` 지원)과 가짜 HTTP 응답(`httpx.MockTransport`)을 써서 API 키 없이 돌아가는 `pytest` 테스트 8개를 작성했습니다.
 
 ## 실행 방법
 ```bash
@@ -21,7 +21,7 @@ pip install -r requirements.txt
 # 단위 테스트 실행 (API 키 없이 실행 가능)
 python -m pytest -v
 
-# PDF 추출 결과만 확인
+# PDF 추출 결과만 확인 (samples/sample.pdf는 저장소에 미포함 — 직접 준비한 PDF 경로 지정)
 python -m src.pipeline samples/sample.pdf --dry-run
 
 # LLM 요약까지 실행 (.env 파일에 LLM_API_KEY 설정 필요)
@@ -29,8 +29,8 @@ cp .env.example .env
 python -m src.pipeline samples/sample.pdf --output result.json
 ```
 
-## 테스트 확인 내용
-- **정상 PDF (Gemini 2.5 Flash 연동):** *Attention Is All You Need* 논문(15쪽, 35,680자, 표 9개) 입력 시 본문 16,000자·표 5개로 정리해 JSON 출력 및 `confidence_note` 생략 안내 정상 동작 확인
+## 실행 확인 내용
+- **정상 PDF (Gemini 2.5 Flash 연동):** *Attention Is All You Need* 논문(15쪽, 35,680자, 표 9개) 입력 시 본문 16,000자·표 5개로 정리해 JSON 출력 및 `confidence_note` 생략 안내 동작 확인
 - **이미지 PDF 예외 확인:** 페이지당 텍스트 객체가 0개인 10쪽짜리 이미지 PDF 입력 시 API를 호출하지 않고 `EmptyPDFError`로 종료 확인
 
 ```json
