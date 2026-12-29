@@ -1,51 +1,37 @@
 # pdf-structured-extractor
 
-PDF 문서에서 텍스트와 표를 추출하고, 컨텍스트 최적화와 스키마 검증을 거쳐 구조화 JSON 요약을 생성하는 Python CLI 파이프라인입니다.
+PDF 파일에서 텍스트와 표를 추출한 뒤, LLM API로 정해진 JSON 형식에 맞춰 요약 결과를 뽑아주는 Python CLI 도구입니다.
 
-## 주요 기능
-- **PDF 텍스트·표 추출 (`src/pdf_parser.py`)**: `pdfplumber` 기반 텍스트 및 표 정제, `max_pages` 상한선 적용
-- **컨텍스트 최적화 및 누락 투명화 (`src/context_optimizer.py`)**:
-  - 빈 칸·특수 아이콘뿐인 노이즈 표를 정규식으로 제거하고, 다열·수치 밀도 기준으로 핵심 표 우선순위 정렬
-  - 긴 문서는 앞부분(60%)과 뒷부분(40%)을 함께 보존하는 Head/Tail 예산 배분 적용
-  - 본문·표 생략이 발생하면 프롬프트에 명시하고, 최종 결과의 `confidence_note`에 `[시스템 안내]` 경고를 자동 주입해 조용한 데이터 유실(Silent Data Loss) 방지
-- **스키마 강제 (`src/schemas.py`)**: Pydantic v2(`DocumentSummary`, `ParsedDocument`)로 입출력 JSON 형식 검증
-- **장애 대응형 LLM 클라이언트 (`src/llm_client.py`)**:
-  - `connect`/`read` 타임아웃 분리 (`httpx.Timeout`)
-  - `429`/`5xx` 및 네트워크·타임아웃 일시 장애만 `tenacity`(Exponential Backoff + Jitter)로 재시도
-  - `400`/`401`/`403` 인증·요청 오류는 재시도 없이 즉시 실패 처리
-- **운영 로깅 & 테스트 (`src/pipeline.py`, `tests/test_pipeline.py`)**: `logging` 모듈 기반 상태 기록, 의존성 주입(`Summarizer` Protocol) 및 `httpx.MockTransport`로 외부 API 키 없이 재현 가능한 단위 테스트 8종 제공
+## 만든 이유
+PDF 문서를 LLM에 그대로 넘기면 깨진 파일이나 스캔 이미지 PDF에서 에러가 나거나, 응답 형식이 매번 달라져 후처리가 번거로운 문제가 있습니다. 추출 → 입력 정리 → LLM 호출 → 결과 검증 과정을 파이프라인으로 묶고, 예외 상황과 테스트 코드까지 포함해 정리해 본 프로젝트입니다.
 
-## 막아둔 예외 케이스
-1. 존재하지 않는 파일 또는 `.pdf` 외 확장자 입력 차단
-2. 손상된 PDF(`PdfminerException` / `PDFSyntaxError`) 및 암호 잠금 PDF를 도메인 예외(`PDFParseError`)로 변환
-3. 텍스트·표가 없는 빈 문서 또는 스캔 이미지 PDF 조기 차단(`EmptyPDFError`) — 불필요한 API 비용·환각 방지
-4. LLM API 일시 장애(`429`/타임아웃) 자동 재시도 및 비재시도 오류(`401`) 즉시 실패 분리
-5. LLM이 스키마를 위반하거나 깨진 JSON을 반환할 경우 `LLMResponseFormatError`로 차단
-6. 긴 문서 절단 시 생략 범위가 감춰지지 않도록 로그 경고 + `confidence_note` 시스템 안내 강제 주입
+## 구조 및 기능
+- `src/pdf_parser.py`: `pdfplumber`로 텍스트와 표를 추출합니다. 없는 파일, PDF가 아닌 파일, 손상·암호화된 파일(`PdfminerException` 등), 텍스트가 없는 스캔/이미지 PDF를 사전에 걸러냅니다.
+- `src/context_optimizer.py`: 빈 칸이나 특수문자만 들어 있는 가짜 표를 제외하고, 내용이 많은 표 위주로 우선순위를 매깁니다. 긴 문서는 앞부분(60%)과 뒷부분(40%)을 함께 넣어 뒷내용이 통째로 잘리지 않게 하고, 생략이 발생하면 결과의 `confidence_note`에 표시합니다.
+- `src/llm_client.py`: `httpx`로 connect/read 타임아웃을 나눠 설정하고, `tenacity`로 429·5xx·네트워크 오류만 재시도합니다. 401 같은 인증 오류는 바로 실패 처리합니다.
+- `src/schemas.py`: `Pydantic`으로 LLM 출력 JSON이 필수 필드와 타입을 지키는지 검증합니다.
+- `src/pipeline.py` / `tests/test_pipeline.py`: CLI 실행 진입점(`--dry-run`, `--output` 지원)과 외부 API 키 없이 돌아가는 `pytest` 테스트 8개를 작성했습니다.
 
 ## 실행 방법
 ```bash
-# 1. 가상환경 생성 및 패키지 설치
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# 2. 단위 테스트 실행 (API 키 없이 실행 가능, 8/8 통과)
+# 단위 테스트 실행 (API 키 없이 실행 가능)
 python -m pytest -v
 
-# 3. PDF 추출만 확인 (--dry-run)
+# PDF 추출 결과만 확인
 python -m src.pipeline samples/sample.pdf --dry-run
 
-# 4. LLM 요약까지 실행 (.env에 LLM_API_KEY 설정 필요)
+# LLM 요약까지 실행 (.env 파일에 LLM_API_KEY 설정 필요)
 cp .env.example .env
 python -m src.pipeline samples/sample.pdf --output result.json
 ```
 
-## 실행 결과 예시 (E2E 검증)
-
-### 1) 정상 텍스트 PDF (Gemini 2.5 Flash 연동)
-- **입력:** *Attention Is All You Need* 논문 PDF (15페이지, 35,680자, 표 9개)
-- **처리:** Head/Tail 16,000자(44.8%) + 정보 밀도 상위 표 5개 선별, 추출 ~3.1초 + LLM 구조화·검증 ~4.6초
+## 테스트 확인 내용
+- **정상 PDF (Gemini 2.5 Flash 연동):** *Attention Is All You Need* 논문(15쪽, 35,680자, 표 9개) 입력 시 본문 16,000자·표 5개로 정리해 JSON 출력 및 `confidence_note` 생략 안내 정상 동작 확인
+- **이미지 PDF 예외 확인:** 페이지당 텍스트 객체가 0개인 10쪽짜리 이미지 PDF 입력 시 API를 호출하지 않고 `EmptyPDFError`로 종료 확인
 
 ```json
 {
@@ -63,11 +49,3 @@ python -m src.pipeline samples/sample.pdf --output result.json
   "confidence_note": "원문 PDF의 중간 19,680자가 생략되었으나 제목, 초록, 모델 아키텍처 및 주요 실험 결과 등 핵심 내용은 온전하게 파악됨. | [시스템 안내] 본문 35,680자 중 앞/뒤 16,000자(44.8%)만 반영되고 중간 본문이 생략됨; 유효 표 9개 중 정보 밀도 상위 5개만 반영됨"
 }
 ```
-
-### 2) 예외 차단 검증 (텍스트 없는 이미지 PDF)
-- **입력:** 10페이지 이미지 기반 PDF (페이지당 텍스트 객체 0개, 이미지 1장)
-- **결과:** LLM API를 호출하지 않고 `EmptyPDFError`로 0.02초 만에 조기 차단
-
-## 향후 개선 계획
-- 대용량 문서의 중간 내용까지 누락 없이 처리하는 비동기 Map-Reduce 청크 분할 요약 파이프라인 확장
-- `EmptyPDFError` 발생 시 OCR 전처리 또는 멀티모달 모델로 자동 분기하는 폴백 경로 추가
